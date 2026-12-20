@@ -1,0 +1,549 @@
+import type { ParsedDiagram } from './parser';
+import type {
+  DiagramEdge,
+  DiagramNode,
+  LayoutEdge,
+  LayoutNode,
+  LayoutOptions,
+  LayoutResult,
+  Point,
+  PortSide,
+} from './types';
+
+export const DEFAULT_LAYOUT_OPTIONS: LayoutOptions = {
+  paddingX: 20,
+  paddingY: 14,
+  colGap: 64,
+  rowGap: 56,
+  fontSize: 14,
+  lineHeight: 20,
+  fontFamily: 'system-ui, -apple-system, sans-serif',
+  stubLength: 22,
+};
+
+interface MeasuredNode extends DiagramNode {
+  width: number;
+  height: number;
+  col: number;
+  row: number;
+}
+
+interface GridCell {
+  col: number;
+  row: number;
+}
+
+/**
+ * テキストの描画サイズを計測する（SSRやテスト環境では文字数ベースでフォールバック）
+ */
+function measureTextBlock(
+  text: string,
+  options: LayoutOptions
+): { textWidth: number; textHeight: number } {
+  const lines = (text || ' ').split('\n');
+  let maxWidth = 0;
+
+  if (typeof document !== 'undefined') {
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.font = `${options.fontSize}px ${options.fontFamily}`;
+      for (const line of lines) {
+        maxWidth = Math.max(maxWidth, ctx.measureText(line).width);
+      }
+    }
+  }
+
+  if (maxWidth === 0) {
+    for (const line of lines) {
+      // 全角を1.0、半角を0.55として概算
+      let units = 0;
+      for (const ch of line) {
+        units += ch.charCodeAt(0) > 0xff ? 1.0 : 0.55;
+      }
+      maxWidth = Math.max(maxWidth, units * options.fontSize);
+    }
+  }
+
+  return {
+    textWidth: Math.ceil(maxWidth),
+    textHeight: Math.max(options.lineHeight, lines.length * options.lineHeight),
+  };
+}
+
+/**
+ * ノード種別（ひし形・平行四辺形など）ごとの外接矩形サイズを計算
+ */
+function computeNodeBoxSize(
+  node: DiagramNode,
+  options: LayoutOptions
+): { width: number; height: number } {
+  const { textWidth, textHeight } = measureTextBlock(node.label || node.id, options);
+  const baseW = textWidth + options.paddingX * 2;
+  const baseH = textHeight + options.paddingY * 2;
+
+  switch (node.kind) {
+    case 'condition':
+      // ひし形は内接テキストがはみ出さないよう対角線を広げる
+      return {
+        width: Math.max(110, Math.ceil(baseW * 1.45)),
+        height: Math.max(68, Math.ceil(baseH * 1.55)),
+      };
+    case 'inputoutput':
+    case 'input':
+    case 'output':
+      // 斜辺の傾き分だけ横幅を広げる
+      return {
+        width: Math.max(100, baseW + 24),
+        height: Math.max(46, baseH),
+      };
+    case 'subroutine':
+      return {
+        width: Math.max(100, baseW + 20),
+        height: Math.max(46, baseH),
+      };
+    case 'start':
+    case 'end':
+      return {
+        width: Math.max(96, baseW + 12),
+        height: Math.max(44, baseH),
+      };
+    default:
+      return {
+        width: Math.max(96, baseW),
+        height: Math.max(44, baseH),
+      };
+  }
+}
+
+/**
+ * 出発ポートのデフォルト方向を決定（flowchart.js 互換）
+ */
+function resolveDefaultExitSide(node: DiagramNode, edge: DiagramEdge): PortSide {
+  if (edge.side) return edge.side;
+
+  if (node.kind === 'condition') {
+    const b = edge.branch?.toLowerCase();
+    if (b === 'no' || b === 'false') return 'right';
+    return 'bottom';
+  }
+
+  if (node.kind === 'parallel') {
+    if (edge.branch === 'path2') return 'right';
+    if (edge.branch === 'path3') return 'left';
+    return 'bottom';
+  }
+
+  return 'bottom';
+}
+
+/**
+ * 2次元グリッド上にノードを配置する
+ */
+function assignGridPositions(
+  nodes: Map<string, DiagramNode>,
+  edges: DiagramEdge[]
+): Map<string, GridCell> {
+  const placed = new Map<string, GridCell>();
+  const occupied = new Set<string>();
+  const keyOf = (c: number, r: number) => `${c},${r}`;
+
+  const outgoing = new Map<string, DiagramEdge[]>();
+  const incomingCount = new Map<string, number>();
+
+  for (const id of nodes.keys()) {
+    outgoing.set(id, []);
+    incomingCount.set(id, 0);
+  }
+  for (const edge of edges) {
+    if (!nodes.has(edge.from) || !nodes.has(edge.to)) continue;
+    outgoing.get(edge.from)!.push(edge);
+    incomingCount.set(edge.to, (incomingCount.get(edge.to) ?? 0) + 1);
+  }
+
+  // 開始ノード候補（start種別 -> 入次数0 -> 定義順の先頭）
+  const roots: string[] = [];
+  for (const [id, node] of nodes) {
+    if (node.kind === 'start') roots.push(id);
+  }
+  if (roots.length === 0) {
+    for (const [id, count] of incomingCount) {
+      if (count === 0) roots.push(id);
+    }
+  }
+  if (roots.length === 0 && nodes.size > 0) {
+    roots.push(nodes.keys().next().value!);
+  }
+
+  const findNearestFreeCell = (startCol: number, startRow: number, dir: PortSide): GridCell => {
+    let c = startCol;
+    let r = startRow;
+
+    if (dir === 'bottom') r += 1;
+    else if (dir === 'top') r -= 1;
+    else if (dir === 'right') c += 1;
+    else if (dir === 'left') c -= 1;
+
+    // 衝突時は進行方向または右・下方向へシフトして空きマスを探す
+    let guard = 0;
+    while (occupied.has(keyOf(c, r)) && guard < 200) {
+      if (dir === 'right' || dir === 'left') {
+        r += 1;
+      } else {
+        c += 1;
+      }
+      guard++;
+    }
+    return { col: c, row: r };
+  };
+
+  const traverse = (startId: string, origin: GridCell) => {
+    if (placed.has(startId)) return;
+
+    const queue: Array<{ id: string; cell: GridCell }> = [{ id: startId, cell: origin }];
+    placed.set(startId, origin);
+    occupied.add(keyOf(origin.col, origin.row));
+
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      const node = nodes.get(current.id)!;
+      const nextEdges = outgoing.get(current.id) ?? [];
+
+      // bottom 方向のエッジを先に処理して主軸を縦に揃える
+      const sortedEdges = [...nextEdges].sort((a, b) => {
+        const sideA = resolveDefaultExitSide(node, a);
+        const sideB = resolveDefaultExitSide(node, b);
+        if (sideA === sideB) return 0;
+        if (sideA === 'bottom') return -1;
+        if (sideB === 'bottom') return 1;
+        return 0;
+      });
+
+      for (const edge of sortedEdges) {
+        if (placed.has(edge.to)) continue;
+        const exitSide = resolveDefaultExitSide(node, edge);
+        const nextCell = findNearestFreeCell(current.cell.col, current.cell.row, exitSide);
+        placed.set(edge.to, nextCell);
+        occupied.add(keyOf(nextCell.col, nextCell.row));
+        queue.push({ id: edge.to, cell: nextCell });
+      }
+    }
+  };
+
+  let nextRootCol = 0;
+  for (const rootId of roots) {
+    if (!placed.has(rootId)) {
+      const cell = findNearestFreeCell(nextRootCol, -1, 'bottom');
+      traverse(rootId, cell);
+      nextRootCol += 2;
+    }
+  }
+
+  // 孤立ノードがあれば末尾に配置
+  for (const id of nodes.keys()) {
+    if (!placed.has(id)) {
+      const cell = findNearestFreeCell(nextRootCol, -1, 'bottom');
+      traverse(id, cell);
+      nextRootCol += 1;
+    }
+  }
+
+  // 負の列・行インデックスが発生した場合に 0 始まりへ正規化
+  let minCol = Infinity;
+  let minRow = Infinity;
+  for (const cell of placed.values()) {
+    minCol = Math.min(minCol, cell.col);
+    minRow = Math.min(minRow, cell.row);
+  }
+  if (minCol !== 0 || minRow !== 0) {
+    for (const [id, cell] of placed) {
+      placed.set(id, { col: cell.col - minCol, row: cell.row - minRow });
+    }
+  }
+
+  return placed;
+}
+
+/**
+ * ノード上の接続ポート座標を取得
+ */
+function getPortPoint(node: LayoutNode, side: PortSide): Point {
+  switch (side) {
+    case 'top':
+      return { x: node.x + node.width / 2, y: node.y };
+    case 'bottom':
+      return { x: node.x + node.width / 2, y: node.y + node.height };
+    case 'left':
+      return { x: node.x, y: node.y + node.height / 2 };
+    case 'right':
+      return { x: node.x + node.width, y: node.y + node.height / 2 };
+  }
+}
+
+/**
+ * ポート方向へ突き出したスタブ先端座標を計算
+ */
+function offsetFromPort(pt: Point, side: PortSide, dist: number): Point {
+  switch (side) {
+    case 'top':
+      return { x: pt.x, y: pt.y - dist };
+    case 'bottom':
+      return { x: pt.x, y: pt.y + dist };
+    case 'left':
+      return { x: pt.x - dist, y: pt.y };
+    case 'right':
+      return { x: pt.x + dist, y: pt.y };
+  }
+}
+
+/**
+ * 終点ノードへの最適な入力ポートを選択
+ */
+function chooseEntrySide(from: LayoutNode, to: LayoutNode, exitSide: PortSide): PortSide {
+  // 自己ループ
+  if (from.id === to.id) {
+    return exitSide === 'right' ? 'top' : 'right';
+  }
+  // 下方向への順行
+  if (to.row > from.row && to.col === from.col) {
+    return 'top';
+  }
+  // 上方向への戻りループ（条件分岐からの再試行など）
+  if (to.row <= from.row) {
+    if (exitSide === 'right' || to.col < from.col) return 'right';
+    if (exitSide === 'left' || to.col > from.col) return 'left';
+    return 'top';
+  }
+  // 斜め下への遷移
+  if (to.col > from.col) {
+    return exitSide === 'right' ? 'top' : 'left';
+  }
+  return exitSide === 'left' ? 'top' : 'right';
+}
+
+/**
+ * 連続する同一直線上の冗長な中間点を間引く
+ */
+function simplifyOrthogonalPoints(points: Point[]): Point[] {
+  if (points.length <= 2) return points;
+  const result: Point[] = [points[0]];
+
+  for (let i = 1; i < points.length - 1; i++) {
+    const prev = result[result.length - 1];
+    const curr = points[i];
+    const next = points[i + 1];
+
+    const sameX = Math.abs(prev.x - curr.x) < 0.5 && Math.abs(curr.x - next.x) < 0.5;
+    const sameY = Math.abs(prev.y - curr.y) < 0.5 && Math.abs(curr.y - next.y) < 0.5;
+    if (!sameX && !sameY) {
+      result.push(curr);
+    }
+  }
+  result.push(points[points.length - 1]);
+  return result;
+}
+
+/**
+ * 2ノード間の直交折れ線パスを計算する
+ */
+function routeOrthogonalEdge(
+  from: LayoutNode,
+  to: LayoutNode,
+  edge: DiagramEdge,
+  allNodes: LayoutNode[],
+  options: LayoutOptions
+): { points: Point[]; labelPosition?: Point } {
+  const exitSide = resolveDefaultExitSide(from, edge);
+  const entrySide = chooseEntrySide(from, to, exitSide);
+
+  const start = getPortPoint(from, exitSide);
+  const end = getPortPoint(to, entrySide);
+  const s1 = offsetFromPort(start, exitSide, options.stubLength);
+  const e1 = offsetFromPort(end, entrySide, options.stubLength);
+
+  const rawPoints: Point[] = [start, s1];
+
+  const isExitHorizontal = exitSide === 'left' || exitSide === 'right';
+  const isEntryHorizontal = entrySide === 'left' || entrySide === 'right';
+
+  // 戻りループ（下から上へ戻るエッジ）は外側のガターを経由してノード重なりを防ぐ
+  if (to.row <= from.row && from.id !== to.id) {
+    const minCol = Math.min(from.col, to.col);
+    const maxCol = Math.max(from.col, to.col);
+    const relevantNodes = allNodes.filter((n) => n.col >= minCol && n.col <= maxCol);
+
+    if (exitSide === 'right' || entrySide === 'right') {
+      const maxRight = Math.max(...relevantNodes.map((n) => n.x + n.width));
+      const gutterX = maxRight + options.colGap * 0.5;
+      rawPoints.push({ x: gutterX, y: s1.y }, { x: gutterX, y: e1.y });
+    } else if (exitSide === 'left' || entrySide === 'left') {
+      const minLeft = Math.min(...relevantNodes.map((n) => n.x));
+      const gutterX = Math.max(8, minLeft - options.colGap * 0.5);
+      rawPoints.push({ x: gutterX, y: s1.y }, { x: gutterX, y: e1.y });
+    } else {
+      const maxRight = Math.max(...relevantNodes.map((n) => n.x + n.width));
+      const gutterX = maxRight + options.colGap * 0.5;
+      rawPoints.push({ x: gutterX, y: s1.y }, { x: gutterX, y: e1.y });
+    }
+  } else if (isExitHorizontal && isEntryHorizontal) {
+    const midX = (s1.x + e1.x) / 2;
+    rawPoints.push({ x: midX, y: s1.y }, { x: midX, y: e1.y });
+  } else if (!isExitHorizontal && !isEntryHorizontal) {
+    const midY = (s1.y + e1.y) / 2;
+    rawPoints.push({ x: s1.x, y: midY }, { x: e1.x, y: midY });
+  } else if (isExitHorizontal && !isEntryHorizontal) {
+    // 横に出発して縦に入る（例: cond(no) -> right -> top）
+    if (
+      (exitSide === 'right' && e1.x >= s1.x) ||
+      (exitSide === 'left' && e1.x <= s1.x)
+    ) {
+      rawPoints.push({ x: e1.x, y: s1.y });
+    } else {
+      const midY = (s1.y + e1.y) / 2;
+      rawPoints.push({ x: s1.x, y: midY }, { x: e1.x, y: midY });
+    }
+  } else {
+    // 縦に出発して横に入る
+    if (
+      (exitSide === 'bottom' && e1.y >= s1.y) ||
+      (exitSide === 'top' && e1.y <= s1.y)
+    ) {
+      rawPoints.push({ x: s1.x, y: e1.y });
+    } else {
+      const midX = (s1.x + e1.x) / 2;
+      rawPoints.push({ x: midX, y: s1.y }, { x: midX, y: e1.y });
+    }
+  }
+
+  rawPoints.push(e1, end);
+  const points = simplifyOrthogonalPoints(rawPoints);
+
+  // 分岐ラベル（yes / no / path1 等）は出発ポートのスタブ付近に配置
+  const labelText = edge.customText ?? edge.branch;
+  let labelPosition: Point | undefined;
+  if (labelText) {
+    if (exitSide === 'right') {
+      labelPosition = { x: start.x + 8, y: start.y - 8 };
+    } else if (exitSide === 'left') {
+      labelPosition = { x: start.x - 28, y: start.y - 8 };
+    } else if (exitSide === 'top') {
+      labelPosition = { x: start.x + 8, y: start.y - 10 };
+    } else {
+      labelPosition = { x: start.x + 8, y: start.y + 16 };
+    }
+  }
+
+  return { points, labelPosition };
+}
+
+/**
+ * パース済みダイアグラムから全体の座標・ルーティング結果を生成するエントリーポイント
+ */
+export function computeFlowchartLayout(
+  parsed: ParsedDiagram,
+  userOptions: Partial<LayoutOptions> = {}
+): LayoutResult {
+  const options: LayoutOptions = { ...DEFAULT_LAYOUT_OPTIONS, ...userOptions };
+  const margin = 32;
+
+  if (parsed.nodes.size === 0) {
+    return { width: 320, height: 160, nodes: [], edges: [] };
+  }
+
+  const gridCells = assignGridPositions(parsed.nodes, parsed.edges);
+
+  let maxCol = 0;
+  let maxRow = 0;
+  const measured: MeasuredNode[] = [];
+
+  for (const [id, node] of parsed.nodes) {
+    const cell = gridCells.get(id) ?? { col: 0, row: 0 };
+    const size = computeNodeBoxSize(node, options);
+    maxCol = Math.max(maxCol, cell.col);
+    maxRow = Math.max(maxRow, cell.row);
+    measured.push({
+      ...node,
+      col: cell.col,
+      row: cell.row,
+      width: size.width,
+      height: size.height,
+    });
+  }
+
+  // 列ごとの最大幅・行ごとの最大高さを集計
+  const colWidths = new Array<number>(maxCol + 1).fill(96);
+  const rowHeights = new Array<number>(maxRow + 1).fill(44);
+
+  for (const m of measured) {
+    colWidths[m.col] = Math.max(colWidths[m.col], m.width);
+    rowHeights[m.row] = Math.max(rowHeights[m.row], m.height);
+  }
+
+  // 各列・行の開始座標（累積オフセット）を計算
+  const colOffsets = new Array<number>(maxCol + 1).fill(0);
+  const rowOffsets = new Array<number>(maxRow + 1).fill(0);
+
+  let cursorX = margin;
+  for (let c = 0; c <= maxCol; c++) {
+    colOffsets[c] = cursorX;
+    cursorX += colWidths[c] + options.colGap;
+  }
+
+  let cursorY = margin;
+  for (let r = 0; r <= maxRow; r++) {
+    rowOffsets[r] = cursorY;
+    cursorY += rowHeights[r] + options.rowGap;
+  }
+
+  // 各セルの中央にノードを配置
+  const layoutNodes: LayoutNode[] = measured.map((m) => ({
+    id: m.id,
+    kind: m.kind,
+    label: m.label,
+    state: m.state,
+    href: m.href,
+    target: m.target,
+    col: m.col,
+    row: m.row,
+    width: m.width,
+    height: m.height,
+    x: colOffsets[m.col] + (colWidths[m.col] - m.width) / 2,
+    y: rowOffsets[m.row] + (rowHeights[m.row] - m.height) / 2,
+  }));
+
+  const nodeById = new Map(layoutNodes.map((n) => [n.id, n]));
+
+  // 全エッジのルーティング計算
+  const layoutEdges: LayoutEdge[] = [];
+  parsed.edges.forEach((edge, idx) => {
+    const fromNode = nodeById.get(edge.from);
+    const toNode = nodeById.get(edge.to);
+    if (!fromNode || !toNode) return;
+
+    const routed = routeOrthogonalEdge(fromNode, toNode, edge, layoutNodes, options);
+    layoutEdges.push({
+      ...edge,
+      key: `${edge.from}->${edge.to}#${idx}`,
+      points: routed.points,
+      labelPosition: routed.labelPosition,
+    });
+  });
+
+  // 折れ線の外側ガターも含めた全体の SVG バウンディングサイズを算出
+  let totalWidth = cursorX - options.colGap + margin;
+  let totalHeight = cursorY - options.rowGap + margin;
+
+  for (const edge of layoutEdges) {
+    for (const pt of edge.points) {
+      totalWidth = Math.max(totalWidth, pt.x + margin);
+      totalHeight = Math.max(totalHeight, pt.y + margin);
+    }
+  }
+
+  return {
+    width: Math.ceil(totalWidth),
+    height: Math.ceil(totalHeight),
+    nodes: layoutNodes,
+    edges: layoutEdges,
+  };
+}
